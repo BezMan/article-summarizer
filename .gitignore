@@ -1,0 +1,46 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+
+# Next.js build output
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# secrets: ignore every env file except the template
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Vercel local link (project/org IDs)
+.vercel
+
+# Supabase CLI local state
+supabase/.temp/
+supabase/.branches/
+
+# Claude Code: keep shared config, ignore personal/local
+.claude/settings.local.json
+CLAUDE.local.md
+
+# testing / coverage
+coverage/
+
+# logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
