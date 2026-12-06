@@ -40,7 +40,7 @@ export async function POST(req: Request) {
       .from("summaries")
       .select("id", { count: "exact", head: true })
       .gte("created_at", since);
-    if (countError) throw new StorageError();
+    if (countError) throw new StorageError(countError.code);
     if ((count ?? 0) >= env.DAILY_CAP) throw new DailyCapError();
 
     // 6. Fetch with SSRF protections, 7. extract text
@@ -57,7 +57,7 @@ export async function POST(req: Request) {
         const winner = await findByUrl(url);
         if (winner) return NextResponse.json({ ...winner, duplicate: true }, { status: 200 });
       }
-      throw new StorageError();
+      throw new StorageError(error.code);
     }
 
     // 10. Respond
@@ -83,7 +83,7 @@ async function readUrlFromBody(req: Request): Promise<string> {
 
 async function findByUrl(url: string): Promise<SummaryRow | null> {
   const { data, error } = await getSupabase().from("summaries").select(COLUMNS).eq("url", url).maybeSingle();
-  if (error) throw new StorageError();
+  if (error) throw new StorageError(error.code);
   return (data as SummaryRow | null) ?? null;
 }
 
@@ -91,7 +91,8 @@ function toErrorResponse(err: unknown, host?: string) {
   if (err instanceof AppError) {
     // Log only the code, status and hostname. Never env values, full URLs, or upstream bodies.
     const upstream = err instanceof GeminiError ? err.upstreamStatus : undefined;
-    console.error("[summarize]", { code: err.code, status: err.status, host, upstream });
+    const dbCode = err instanceof StorageError ? err.dbCode : undefined;
+    console.error("[summarize]", { code: err.code, status: err.status, host, upstream, dbCode });
     return NextResponse.json(errorBody(err), { status: err.status });
   }
   console.error("[summarize]", { code: "internal", host, name: err instanceof Error ? err.name : typeof err });

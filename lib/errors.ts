@@ -53,7 +53,8 @@ export class ConfigError extends ServiceUnavailableError {
 }
 
 export class StorageError extends ServiceUnavailableError {
-  constructor() {
+  /** Postgres/PostgREST error code, for logs only (e.g. PGRST205 = table missing). */
+  constructor(public readonly dbCode?: string) {
     super("storage_unavailable", "Storage is temporarily unavailable.");
   }
 }

@@ -14,7 +14,9 @@ async function loadSummaries(): Promise<SummaryRow[] | null> {
     if (error) throw error;
     return (data ?? []) as SummaryRow[];
   } catch (err) {
-    console.error("[page] failed to load summaries", { name: err instanceof Error ? err.name : typeof err });
+    // Log only the DB error code (e.g. PGRST205 = table missing, 42501 = permission). Never keys or payloads.
+    const code = (err as { code?: unknown } | null)?.code;
+    console.error("[page] failed to load summaries", { code: typeof code === "string" ? code : "unknown" });
     return null;
   }
 }

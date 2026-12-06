@@ -11,3 +11,8 @@ create index if not exists summaries_created_at_idx on public.summaries (created
 
 alter table public.summaries enable row level security;
 -- Intentionally NO policies: anon/authenticated roles get nothing; service role bypasses RLS.
+
+-- Newer Supabase projects don't auto-grant table privileges to API roles.
+-- Least privilege: the server only reads and inserts (no update/delete).
+revoke all on public.summaries from anon, authenticated;
+grant select, insert on public.summaries to service_role;
