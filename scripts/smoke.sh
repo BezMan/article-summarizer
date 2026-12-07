@@ -79,10 +79,18 @@ if grep -q '"duplicate":true' <<<"${BODY}"; then ok "duplicate flag set"; else b
 check "duplicate (fragment variant)" "${ARTICLE}#History" "200"
 check "duplicate (utm variant)" "${ARTICLE}?utm_source=newsletter&utm_medium=email" "200"
 if grep -q '"duplicate":true' <<<"${BODY}"; then ok "normalized duplicate flag set"; else bad "normalized duplicate flag set" "${BODY:0:200}"; fi
-if curl -s -m 30 "${BASE_URL}/" | grep -qF "${ARTICLE}"; then
+HOME_HTML="$(curl -s -m 30 "${BASE_URL}/")"
+if grep -qF "${ARTICLE}" <<<"${HOME_HTML}"; then
   ok "home page lists saved summary (persists across requests)"
 else
   bad "home page lists saved summary" "URL not found in GET /"
+fi
+# The duplicate requests above bumped last_requested_at, so this URL must now be first in the list.
+TOP_URL="$(grep -o 'href="https\{0,1\}://[^"]*" target="_blank"' <<<"${HOME_HTML}" | head -1 | sed 's/^href="//; s/" target="_blank"$//')"
+if [[ "${TOP_URL}" == "${ARTICLE}" ]]; then
+  ok "re-submitted URL moved to the top of the list"
+else
+  bad "re-submitted URL moved to the top" "top of list is '${TOP_URL}'"
 fi
 
 echo "== SSRF"
