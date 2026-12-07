@@ -69,7 +69,9 @@ The smoke script checks:
 - bad URLs, a PDF, a 3 MB page (truncated), an upstream 404 and a slow page (502 in under 12s)
 - that no error response leaks internals
 
-Set `SMOKE_CAP=1` with a server started with `DAILY_CAP=0` to test the 429. `HTTPBIN` can point to an httpbin mirror.
+Set `SMOKE_CAP=1` with a server started with `DAILY_CAP=0` to test the 429.
+
+The redirect-to-private-IP and slow-page cases use postman-echo.com (`REDIRECTOR`). httpbin.org and httpbingo.org now refuse to redirect to private addresses and cap `/delay`, so they can't exercise those paths. Each error case asserts the error code as well as the HTTP status, so a third-party failure can't produce a false pass.
 
 ## Known limitations
 

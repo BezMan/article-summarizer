@@ -5,14 +5,21 @@
 #   BASE_URL=http://localhost:3000 ./scripts/smoke.sh
 #   BASE_URL=https://your-app.vercel.app ./scripts/smoke.sh
 # Optional:
-#   HTTPBIN=https://httpbin.org     mirror for redirect/delay endpoints
-#   SMOKE_CAP=1                     also test the 429 daily cap (start the server with DAILY_CAP=0)
+#   HTTPBIN=https://httpbin.org          multi-hop redirects, JSON, status codes
+#   REDIRECTOR=https://postman-echo.com  open redirect to arbitrary targets + slow responses
+#                                        (httpbin/httpbingo now refuse to redirect to private IPs
+#                                         and cap /delay, so they can't exercise those paths)
+#   SMOKE_CAP=1                          also test the 429 daily cap (start the server with DAILY_CAP=0)
+#
+# Every error case asserts the HTTP status AND the error code in the body, so a check
+# can't pass just because a third-party service happened to fail with the same status.
 #
 # Note: the happy-path cases call Gemini and insert rows (they count toward DAILY_CAP).
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:3000}"
 HTTPBIN="${HTTPBIN:-https://httpbin.org}"
+REDIRECTOR="${REDIRECTOR:-https://postman-echo.com}"
 SMOKE_CAP="${SMOKE_CAP:-0}"
 TMP="$(mktemp)"
 trap 'rm -f "${TMP}"' EXIT
@@ -46,14 +53,18 @@ check_no_leak() {
   fi
 }
 
-# check <name> <url> <expected status regex, e.g. "400" or "200|201">
+# check <name> <url> <expected status regex, e.g. "400" or "200|201"> [expected error code regex]
 check() {
-  local name="$1" target="$2" expected="$3"
+  local name="$1" target="$2" expected="$3" want_code="${4:-}"
   post "${target}"
-  if [[ "${HTTP_CODE}" =~ ^(${expected})$ ]]; then
-    ok "${name} -> ${HTTP_CODE} (${TIME_TOTAL}s)"
-  else
+  local got_code=""
+  got_code="$(sed -n 's/.*"code":"\([^"]*\)".*/\1/p' <<<"${BODY}")"
+  if [[ ! "${HTTP_CODE}" =~ ^(${expected})$ ]]; then
     bad "${name}" "expected ${expected}, got ${HTTP_CODE}: ${BODY:0:200}"
+  elif [[ -n "${want_code}" && ! "${got_code}" =~ ^(${want_code})$ ]]; then
+    bad "${name}" "status ${HTTP_CODE} ok, but expected code ${want_code}, got '${got_code}': ${BODY:0:200}"
+  else
+    ok "${name} -> ${HTTP_CODE}${got_code:+ ${got_code}} (${TIME_TOTAL}s)"
   fi
   check_no_leak "${name}"
 }
@@ -75,48 +86,55 @@ else
 fi
 
 echo "== SSRF"
-check "localhost"                 "http://localhost/"                                   "400"
-check "127.0.0.1"                 "http://127.0.0.1/"                                   "400"
-check "IPv6 loopback"             "http://[::1]/"                                       "400"
-check "decimal 127.0.0.1"         "http://2130706433/"                                  "400"
-check "cloud metadata"            "http://169.254.169.254/latest/meta-data/"            "400"
-check "IPv4-mapped metadata"      "http://[::ffff:169.254.169.254]/"                    "400"
-check "private 10/8"              "http://10.0.0.1/"                                    "400"
-check "CGNAT 100.64/10"           "http://100.64.0.1/"                                  "400"
-check "redirect to metadata IP"   "${HTTPBIN}/redirect-to?url=http://169.254.169.254/latest/meta-data/" "400"
-check "redirect to localhost"     "${HTTPBIN}/redirect-to?url=http://127.0.0.1/"        "400"
-check "too many redirects (5)"    "${HTTPBIN}/redirect/5"                               "502"
+check "localhost"                 "http://localhost/"                                   "400" "blocked_address"
+check "127.0.0.1"                 "http://127.0.0.1/"                                   "400" "blocked_address"
+check "IPv6 loopback"             "http://[::1]/"                                       "400" "blocked_address"
+check "decimal 127.0.0.1"         "http://2130706433/"                                  "400" "blocked_address"
+check "cloud metadata"            "http://169.254.169.254/latest/meta-data/"            "400" "blocked_address"
+check "IPv4-mapped metadata"      "http://[::ffff:169.254.169.254]/"                    "400" "blocked_address"
+check "private 10/8"              "http://10.0.0.1/"                                    "400" "blocked_address"
+check "CGNAT 100.64/10"           "http://100.64.0.1/"                                  "400" "blocked_address"
+check "public name -> 127.0.0.1 (DNS check)" "http://localtest.me/"                     "400" "blocked_address"
+check "redirect to metadata IP"   "${REDIRECTOR}/redirect-to?url=http://169.254.169.254/latest/meta-data/" "400" "blocked_redirect"
+check "redirect to localhost"     "${REDIRECTOR}/redirect-to?url=http://127.0.0.1/"     "400" "blocked_redirect"
+check "redirect to name -> 127.0.0.1" "${REDIRECTOR}/redirect-to?url=http://localtest.me/" "400" "blocked_redirect"
+check "redirect to file://"       "${REDIRECTOR}/redirect-to?url=file:///etc/passwd"    "400" "blocked_redirect"
+check "too many redirects (5)"    "${HTTPBIN}/redirect/5"                               "502" "too_many_redirects"
 
 echo "== Bad input"
-check "not a URL"                 "not-a-url"                                           "400"
-check "ftp scheme"                "ftp://example.com/file"                              "400"
-check "file scheme"               "file:///etc/passwd"                                  "400"
-check "credentials in URL"        "https://user:pass@example.com/"                      "400"
-check "non-standard port"         "https://example.com:8443/"                           "400"
-check "unresolvable host"         "https://no-such-host.invalid/"                       "400"
+check "not a URL"                 "not-a-url"                                           "400" "invalid_url"
+check "ftp scheme"                "ftp://example.com/file"                              "400" "invalid_scheme"
+check "file scheme"               "file:///etc/passwd"                                  "400" "invalid_scheme"
+check "credentials in URL"        "https://user:pass@example.com/"                      "400" "credentials_in_url"
+check "non-standard port"         "https://example.com:8443/"                           "400" "invalid_port"
+check "unresolvable host"         "https://no-such-host.invalid/"                       "400" "dns_failed"
 
 code="$(curl -s -o "${TMP}" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary '{oops' "${BASE_URL}/api/summarize")"
 BODY="$(cat "${TMP}")"
-if [[ "${code}" == "400" ]]; then ok "malformed JSON -> 400"; else bad "malformed JSON" "got ${code}"; fi
+if [[ "${code}" == "400" ]] && grep -q '"code":"invalid_body"' <<<"${BODY}"; then
+  ok "malformed JSON -> 400 invalid_body"
+else
+  bad "malformed JSON" "got ${code}: ${BODY:0:200}"
+fi
 check_no_leak "malformed JSON"
 
 echo "== Content limits"
-check "PDF"                       "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf" "415"
-check "JSON content type"         "${HTTPBIN}/json"                                     "415"
+check "PDF"                       "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf" "415" "unsupported_media_type"
+check "JSON content type"         "${HTTPBIN}/json"                                     "415" "unsupported_media_type"
 check "very large page (3 MB, truncated)" "https://en.wikipedia.org/wiki/List_of_Unicode_characters" "200|201"
-check "upstream 404"              "${HTTPBIN}/status/404"                               "502"
+check "upstream 404"              "${HTTPBIN}/status/404"                               "502" "upstream_status"
 
-post "${HTTPBIN}/delay/15"
-if [[ "${HTTP_CODE}" == "502" ]] && awk "BEGIN{exit !(${TIME_TOTAL} < 12)}"; then
-  ok "slow page -> 502 in ${TIME_TOTAL}s"
+# Slow page: the upstream waits 10s; we must give up at our ~8s deadline (not earlier, not later).
+check "slow page (10s upstream)"  "${REDIRECTOR}/delay/10"                              "502" "timeout"
+if awk "BEGIN{exit !(${TIME_TOTAL} >= 7 && ${TIME_TOTAL} < 10)}"; then
+  ok "slow page cut off at our deadline (${TIME_TOTAL}s, expected 7-10s)"
 else
-  bad "slow page" "expected 502 in <12s, got ${HTTP_CODE} in ${TIME_TOTAL}s: ${BODY:0:200}"
+  bad "slow page timing" "expected 7-10s, took ${TIME_TOTAL}s"
 fi
-check_no_leak "slow page"
 
 if [[ "${SMOKE_CAP}" == "1" ]]; then
   echo "== Daily cap (server must run with DAILY_CAP=0)"
-  check "daily cap reached" "https://en.wikipedia.org/wiki/Special:Random?smoke=${RANDOM}" "429"
+  check "daily cap reached" "https://en.wikipedia.org/wiki/Special:Random?smoke=${RANDOM}" "429" "daily_cap"
 fi
 
 echo
