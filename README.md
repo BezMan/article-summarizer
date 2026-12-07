@@ -37,7 +37,7 @@ flowchart LR
 
 | Component | Responsibility |
 |---|---|
-| `app/page.tsx` | Async server component (`force-dynamic`). Reads the latest 200 summaries straight from Postgres on every request. |
+| `app/page.tsx` | Async server component (`force-dynamic`). Reads the 200 most recently requested summaries straight from Postgres on every request. |
 | `app/SummarizeForm.tsx` | The only client code. Posts the URL to the API, shows the result or error, then calls `router.refresh()` to re-render the server page. Never touches the database. |
 | `app/api/summarize/route.ts` | Thin HTTP adapter: parses the body, wires the real dependencies (the Supabase store, `safeFetch`, Gemini) into the service, and maps errors to status codes. Node runtime, `maxDuration = 60`. |
 | `lib/summarize-service.ts` | The use case, `summarizeUrl()`: validate → dedupe → cap → fetch → summarize → insert. Has no knowledge of HTTP, Supabase or Gemini; it depends on small interfaces. |
@@ -69,13 +69,14 @@ lib/*                      building blocks: url, ip, safe-fetch, extract, gemini
 
 | State | Location | Notes |
 |---|---|---|
-| Summaries | Supabase Postgres, `public.summaries` | `id uuid pk`, `url text unique`, `summary text`, `created_at timestamptz`. The **only** persistent state. |
+| Summaries | Supabase Postgres, `public.summaries` | `id uuid pk`, `url text unique`, `summary text`, `created_at`, `last_requested_at`. The **only** persistent state. |
 | Daily usage cap | Derived from the same table | `count(*) where created_at > now() - 24h`. No counters in memory, so it holds across serverless instances. |
 | Dedupe | `url` unique constraint | The key is the *normalized* URL (fragment, tracking params, host case and trailing slash removed). |
+| List order | `last_requested_at` | Re-submitting a URL updates `last_requested_at`, which moves it to the top. `created_at` never changes, so duplicates never count toward the cap. |
 | Secrets | Vercel env vars | Server-only, never `NEXT_PUBLIC_`; the keys are marked *sensitive*. |
 | Client state | React `useState` | Only the input text and the status message. No cookies, sessions or local storage. |
 
-**Access control.** RLS is enabled with **no policies**, and `anon`/`authenticated` have no grants, so the public Supabase key can read nothing. `service_role`, whose key exists only inside the Vercel function, has exactly `select, insert`. It has no `update`, `delete` or `truncate`, so even a leaked key could not modify or wipe existing rows. See [`supabase/migrations/0001_summaries.sql`](supabase/migrations/0001_summaries.sql).
+**Access control.** RLS is enabled with **no policies**, and `anon`/`authenticated` have no grants, so the public Supabase key can read nothing. `service_role`, whose key exists only inside the Vercel function, has exactly `select`, `insert`, and `update` on the single column `last_requested_at`. It has no `delete` or `truncate` and cannot update `url` or `summary`, so even a leaked key could not alter or wipe existing summaries. See [`supabase/migrations/`](supabase/migrations/).
 
 ## Request flow: `POST /api/summarize`
 
@@ -90,7 +91,7 @@ sequenceDiagram
 
     B->>R: POST { url }
     R->>R: validate shape and normalize URL
-    R->>DB: select by url
+    R->>DB: update last_requested_at where url (returning row)
     alt already summarized
         R-->>B: 200 { ...row, duplicate: true }
     end
@@ -107,7 +108,7 @@ sequenceDiagram
     G-->>R: summary (retry 429/503 up to 2x)
     R->>DB: insert { url, summary }
     alt unique violation (concurrent request won)
-        R->>DB: select by url
+        R->>DB: update last_requested_at where url (returning row)
         R-->>B: 200 { ...row, duplicate: true }
     end
     R-->>B: 201 { ...row, duplicate: false }
@@ -176,8 +177,9 @@ The current design is right for free-tier volume. At 100× traffic, the bottlene
 | **Abuse and fairness.** A single global cap lets one client use up everyone's quota. | **Per-client rate limits** (Vercel WAF or Upstash Redis) on top of the global cap. Add auth if usage needs to be attributed to users. |
 | **Soft cap.** Count-then-insert can overshoot under concurrency. | Enforce the cap **atomically** in a Postgres function (advisory lock, or a daily counter row updated with `UPDATE … RETURNING`). |
 | **Duplicate work.** Concurrent requests for the same new URL each call Gemini, and the unique constraint keeps one result. | The `pending` row claims the URL **before** fetching, so later requests see it and wait instead of calling Gemini again. Also dedupe on `<link rel="canonical">` and a content hash. |
-| **Home page reads.** Every view queries Postgres for 200 rows. | **Cache** the list (`unstable_cache` / tags, invalidated on insert), add **cursor pagination** on an index over `created_at`, which also serves the cap count. |
+| **Home page reads.** Every view queries Postgres for 200 rows. | **Cache** the list (`unstable_cache` / tags, invalidated on insert), add **cursor pagination** on the `last_requested_at` index. |
 | **DNS rebinding** (the remaining SSRF gap). | Re-check the IP **at connect time** (undici `Agent` with a custom `lookup`) and/or route outbound fetches through an egress proxy with an allowlist. |
+| **Shared data across environments.** Preview and Production use the same Supabase project, so testing a preview writes to live data and uses up the live daily cap. | Give Preview its **own database** (a second Supabase project or Supabase branching) with separate keys, scoped in Vercel per environment. Run migrations on preview first, then production. |
 | **Visibility.** | Structured logs to a log drain, plus metrics for Gemini latency and 429 rate, fetch failures by code, and queue depth. Alert on error-rate spikes. |
 
 ## Known limitations

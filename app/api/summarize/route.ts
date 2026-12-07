@@ -13,7 +13,7 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
-const COLUMNS = "id,url,summary,created_at";
+const COLUMNS = "id,url,summary,created_at,last_requested_at";
 
 /** HTTP adapter: parse → run the use case → map the result or error to a response. */
 export async function POST(req: Request) {
@@ -40,8 +40,13 @@ export async function POST(req: Request) {
 function supabaseStore(): SummaryStore {
   const db = getSupabase();
   return {
-    async findByUrl(url) {
-      const { data, error } = await db.from("summaries").select(COLUMNS).eq("url", url).maybeSingle();
+    async touchByUrl(url, requestedAtIso) {
+      const { data, error } = await db
+        .from("summaries")
+        .update({ last_requested_at: requestedAtIso })
+        .eq("url", url)
+        .select(COLUMNS)
+        .maybeSingle();
       if (error) throw new StorageError(error.code);
       return (data as SummaryRow | null) ?? null;
     },
@@ -88,9 +93,13 @@ function hostnameOf(raw: string): string | undefined {
 function toErrorResponse(err: unknown, host?: string) {
   if (err instanceof AppError) {
     // Log only the code, status and hostname. Never env values, full URLs, or upstream bodies.
-    const upstream = err instanceof GeminiError ? err.upstreamStatus : undefined;
-    const dbCode = err instanceof StorageError ? err.dbCode : undefined;
-    console.error("[summarize]", { code: err.code, status: err.status, host, upstream, dbCode });
+    console.error("[summarize]", {
+      code: err.code,
+      status: err.status,
+      ...(host && { host }),
+      ...(err instanceof GeminiError && err.upstreamStatus && { upstream: err.upstreamStatus }),
+      ...(err instanceof StorageError && err.dbCode && { dbCode: err.dbCode }),
+    });
     return NextResponse.json(errorBody(err), { status: err.status });
   }
   console.error("[summarize]", { code: "internal", host, name: err instanceof Error ? err.name : typeof err });

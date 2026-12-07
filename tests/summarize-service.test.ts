@@ -4,13 +4,18 @@ import { summarizeUrl, type SummarizeDeps, type SummaryStore } from "@/lib/summa
 import type { SummaryRow } from "@/lib/types";
 
 const ARTICLE = "<html><body><article><p>" + "Real article content. ".repeat(20) + "</p></article></body></html>";
-const row = (url: string, summary = "S"): SummaryRow => ({ id: "1", url, summary, created_at: "2026-12-07T00:00:00Z" });
+const T0 = "2026-12-07T00:00:00.000Z";
+const row = (url: string, summary = "S"): SummaryRow => ({ id: "1", url, summary, created_at: T0, last_requested_at: T0 });
 
 /** In-memory store with call spies; behaves like the table incl. the unique constraint. */
 function memoryStore(initial: SummaryRow[] = [], countOverride?: number) {
   const rows = [...initial];
   const store: SummaryStore = {
-    findByUrl: vi.fn(async (url: string) => rows.find((r) => r.url === url) ?? null),
+    touchByUrl: vi.fn(async (url: string, at: string) => {
+      const r = rows.find((x) => x.url === url);
+      if (r) r.last_requested_at = at;
+      return r ? { ...r } : null;
+    }),
     countCreatedSince: vi.fn(async () => countOverride ?? rows.length),
     insert: vi.fn(async ({ url, summary }: { url: string; summary: string }) => {
       if (rows.some((r) => r.url === url)) return "conflict" as const;
@@ -61,6 +66,16 @@ describe("summarizeUrl", () => {
     expect(d.summarize).not.toHaveBeenCalled();
   });
 
+  it("moves a re-submitted URL to the top (last_requested_at) without changing created_at", async () => {
+    const { store, rows } = memoryStore([row("https://example.com/a")]);
+    const later = Date.parse("2026-12-08T09:30:00Z");
+    const res = await summarizeUrl("https://example.com/a", deps(store, { now: () => later }));
+    expect(res.duplicate).toBe(true);
+    expect(res.row.last_requested_at).toBe("2026-12-08T09:30:00.000Z");
+    expect(res.row.created_at).toBe(T0);
+    expect(rows[0].created_at).toBe(T0); // the cap counts created_at, so duplicates never use it up
+  });
+
   it("returns 429 at the daily cap before any fetch or LLM call", async () => {
     const { store } = memoryStore([], 10);
     const d = deps(store, { dailyCap: 10 });
@@ -95,12 +110,12 @@ describe("summarizeUrl", () => {
     for (const u of ["ftp://x.com", "http://169.254.169.254/", "not a url"]) {
       expect(await statusOf(summarizeUrl(u, deps(store)))).toBe(400);
     }
-    expect(store.findByUrl).not.toHaveBeenCalled();
+    expect(store.touchByUrl).not.toHaveBeenCalled();
   });
 
   it("propagates storage failures as 503", async () => {
     const { store } = memoryStore();
-    store.findByUrl = vi.fn(async () => {
+    store.touchByUrl = vi.fn(async () => {
       throw new StorageError("PGRST000");
     });
     expect(await statusOf(summarizeUrl("https://example.com/a", deps(store)))).toBe(503);
