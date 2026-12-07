@@ -2,13 +2,6 @@ import "server-only";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { getEnv } from "./env";
 
-export interface SummaryRow {
-  id: string;
-  url: string;
-  summary: string;
-  created_at: string;
-}
-
 let client: SupabaseClient | null = null;
 
 /**

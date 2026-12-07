@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { getEnv } from "@/lib/env";
-import { AppError, BadRequestError, DailyCapError, StorageError, errorBody } from "@/lib/errors";
-import { extractText } from "@/lib/extract";
+import { AppError, BadRequestError, StorageError, errorBody } from "@/lib/errors";
 import { GeminiError, summarize } from "@/lib/gemini";
 import { safeFetch } from "@/lib/safe-fetch";
-import { getSupabase, type SummaryRow } from "@/lib/supabase";
-import { MAX_URL_LENGTH, normalizeUrl, validateUrlShape } from "@/lib/url";
+import { getSupabase } from "@/lib/supabase";
+import { summarizeUrl, type SummaryStore } from "@/lib/summarize-service";
+import type { SummaryRow } from "@/lib/types";
+import { MAX_URL_LENGTH } from "@/lib/url";
 
 export const runtime = "nodejs";
 // Budget: fetch <= 8s + Gemini <= 3 x 12s + backoff ~5s ≈ 49s. 60s fits Vercel Hobby.
@@ -13,58 +14,52 @@ export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 const COLUMNS = "id,url,summary,created_at";
-const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** HTTP adapter: parse → run the use case → map the result or error to a response. */
 export async function POST(req: Request) {
   let host: string | undefined;
   try {
-    // 1. Parse body
     const rawUrl = await readUrlFromBody(req);
+    host = hostnameOf(rawUrl);
 
-    // 2. Shape validation (scheme, credentials, port, literal IPs, localhost)
-    const parsed = validateUrlShape(rawUrl, "input");
-    host = parsed.hostname;
-
-    // 3. Normalize -> dedupe key
-    const url = normalizeUrl(parsed);
     const env = getEnv();
-    const db = getSupabase();
+    const { row, duplicate } = await summarizeUrl(rawUrl, {
+      store: supabaseStore(),
+      dailyCap: env.DAILY_CAP,
+      fetchPage: (url) => safeFetch(url),
+      summarize: (text) => summarize(text, { apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL }),
+    });
 
-    // 4. Dedupe: return existing row without spending cap or Gemini quota
-    const existing = await findByUrl(url);
-    if (existing) return NextResponse.json({ ...existing, duplicate: true }, { status: 200 });
-
-    // 5. Daily cap, counted in the DB (rolling 24h)
-    const since = new Date(Date.now() - DAY_MS).toISOString();
-    const { count, error: countError } = await db
-      .from("summaries")
-      .select("id", { count: "exact", head: true })
-      .gte("created_at", since);
-    if (countError) throw new StorageError(countError.code);
-    if ((count ?? 0) >= env.DAILY_CAP) throw new DailyCapError();
-
-    // 6. Fetch with SSRF protections, 7. extract text
-    const page = await safeFetch(new URL(url));
-    const text = extractText(page.body, page.mimeType);
-
-    // 8. Summarize
-    const summary = await summarize(text, { apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL });
-
-    // 9. Insert; the unique constraint settles concurrent requests for the same URL
-    const { data, error } = await db.from("summaries").insert({ url, summary }).select(COLUMNS).single();
-    if (error) {
-      if (error.code === "23505") {
-        const winner = await findByUrl(url);
-        if (winner) return NextResponse.json({ ...winner, duplicate: true }, { status: 200 });
-      }
-      throw new StorageError(error.code);
-    }
-
-    // 10. Respond
-    return NextResponse.json({ ...(data as SummaryRow), duplicate: false }, { status: 201 });
+    return NextResponse.json({ ...row, duplicate }, { status: duplicate ? 200 : 201 });
   } catch (err) {
     return toErrorResponse(err, host);
   }
+}
+
+/** Supabase adapter for the SummaryStore port. Kept here so only the route and the page touch the DB client. */
+function supabaseStore(): SummaryStore {
+  const db = getSupabase();
+  return {
+    async findByUrl(url) {
+      const { data, error } = await db.from("summaries").select(COLUMNS).eq("url", url).maybeSingle();
+      if (error) throw new StorageError(error.code);
+      return (data as SummaryRow | null) ?? null;
+    },
+    async countCreatedSince(sinceIso) {
+      const { count, error } = await db
+        .from("summaries")
+        .select("id", { count: "exact", head: true })
+        .gte("created_at", sinceIso);
+      if (error) throw new StorageError(error.code);
+      return count ?? 0;
+    },
+    async insert(row) {
+      const { data, error } = await db.from("summaries").insert(row).select(COLUMNS).single();
+      if (error?.code === "23505") return "conflict"; // unique_violation on url
+      if (error) throw new StorageError(error.code);
+      return data as SummaryRow;
+    },
+  };
 }
 
 async function readUrlFromBody(req: Request): Promise<string> {
@@ -81,10 +76,13 @@ async function readUrlFromBody(req: Request): Promise<string> {
   return url;
 }
 
-async function findByUrl(url: string): Promise<SummaryRow | null> {
-  const { data, error } = await getSupabase().from("summaries").select(COLUMNS).eq("url", url).maybeSingle();
-  if (error) throw new StorageError(error.code);
-  return (data as SummaryRow | null) ?? null;
+/** Hostname for logs only (never the full URL, which may carry tokens in the query). */
+function hostnameOf(raw: string): string | undefined {
+  try {
+    return new URL(raw.trim()).hostname;
+  } catch {
+    return undefined;
+  }
 }
 
 function toErrorResponse(err: unknown, host?: string) {

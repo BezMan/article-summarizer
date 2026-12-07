@@ -1,4 +1,5 @@
-import { getSupabase, type SummaryRow } from "@/lib/supabase";
+import { getSupabase } from "@/lib/supabase";
+import type { SummaryRow } from "@/lib/types";
 import SummarizeForm from "./SummarizeForm";
 
 // Always read fresh rows from the DB; never prerender or cache this page.
