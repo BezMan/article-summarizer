@@ -1,84 +1,180 @@
 # Article Summarizer
 
-Paste an article URL. The server fetches the page safely, summarizes it with Gemini, saves `{url, summary}` to Supabase Postgres and lists every saved summary on the home page.
+Paste an article URL and get a short AI summary. Every summary is saved and listed on the home page.
 
-Stack: Next.js 16 (App Router, TypeScript), Supabase Postgres, Gemini REST API. Everything runs on free tiers (Vercel Hobby, Supabase Free, Gemini free tier).
+**Live:** https://article-summarizer-steel.vercel.app
 
-## Setup
+**Stack:** Next.js 16 (App Router, TypeScript) on Vercel · Supabase Postgres · Gemini API. Everything runs on free tiers.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser
+        F["SummarizeForm<br/>(client component)"]
+    end
+
+    subgraph Vercel["Vercel · Node.js function · dub1"]
+        P["app/page.tsx<br/>server component"]
+        R["POST /api/summarize<br/>route handler"]
+        L["lib/<br/>url · ip · safe-fetch<br/>extract · gemini"]
+    end
+
+    DB[("Supabase Postgres<br/>eu-west-1<br/>public.summaries")]
+    G["Gemini API"]
+    W["Target website"]
+
+    F -- "POST {url}" --> R
+    F -. "router.refresh()" .-> P
+    P -- "select (service role)" --> DB
+    R --> L
+    L -- "guarded GET" --> W
+    L -- "generateContent" --> G
+    R -- "lookup · count · insert" --> DB
+```
+
+| Component | Responsibility |
+|---|---|
+| `app/page.tsx` | Async server component (`force-dynamic`). Reads the latest 200 summaries straight from Postgres on every request. |
+| `app/SummarizeForm.tsx` | The only client code. Posts the URL to the API, shows the result or error, then calls `router.refresh()` to re-render the server page. Never touches the database. |
+| `app/api/summarize/route.ts` | Runs the pipeline in order and maps errors to HTTP. Node runtime, `maxDuration = 60`. |
+| `lib/url.ts` · `lib/ip.ts` | Validate URLs (scheme, credentials, port, host) and block private/reserved IPs (IPv4 and IPv6, incl. mapped/NAT64). Normalize the URL into the dedupe key. |
+| `lib/safe-fetch.ts` | SSRF-safe fetch: checks every DNS answer, follows redirects manually and re-checks each hop, enforces the deadline, the content-type allowlist and the byte cap. |
+| `lib/extract.ts` | cheerio: drops scripts and page chrome, prefers `<article>`/`<main>`, caps text at 15k chars. |
+| `lib/gemini.ts` | Calls Gemini over REST, joins the text parts, retries 429/503 with backoff and jitter, throws typed errors. |
+| `lib/supabase.ts` · `lib/env.ts` | Service-role client and env loading. Both import `server-only`, so importing them from client code fails the build. |
+
+The function region (`dub1`, set in `vercel.json`) is next to the database (`eu-west-1`), so each Postgres round-trip stays within Europe.
+
+## Where state lives
+
+| State | Location | Notes |
+|---|---|---|
+| Summaries | Supabase Postgres, `public.summaries` | `id uuid pk`, `url text unique`, `summary text`, `created_at timestamptz`. The **only** persistent state. |
+| Daily usage cap | Derived from the same table | `count(*) where created_at > now() - 24h`. No counters in memory, so it holds across serverless instances. |
+| Dedupe | `url` unique constraint | The key is the *normalized* URL (fragment, tracking params, host case and trailing slash removed). |
+| Secrets | Vercel env vars | Server-only, never `NEXT_PUBLIC_`; the keys are marked *sensitive*. |
+| Client state | React `useState` | Only the input text and the status message. No cookies, sessions or local storage. |
+
+**Access control.** RLS is enabled with **no policies**, and `anon`/`authenticated` have no grants, so the public Supabase key can read nothing. Only `service_role` can access the table, and that key exists only inside the Vercel function. The app itself only ever selects and inserts. See [`supabase/migrations/0001_summaries.sql`](supabase/migrations/0001_summaries.sql).
+
+## Request flow: `POST /api/summarize`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant R as Route handler
+    participant DB as Postgres
+    participant W as Target site
+    participant G as Gemini
+
+    B->>R: POST { url }
+    R->>R: validate shape and normalize URL
+    R->>DB: select by url
+    alt already summarized
+        R-->>B: 200 { ...row, duplicate: true }
+    end
+    R->>DB: count rows from the last 24h
+    alt count ≥ DAILY_CAP
+        R-->>B: 429
+    end
+    loop each hop (max 3 redirects, 8s total)
+        R->>R: DNS lookup, block if ANY address is private
+        R->>W: GET (redirect: manual)
+    end
+    R->>R: check content type, read ≤ 2 MB, extract ≤ 15k chars
+    R->>G: generateContent (key in x-goog-api-key header)
+    G-->>R: summary (retry 429/503 up to 2x)
+    R->>DB: insert { url, summary }
+    alt unique violation (concurrent request won)
+        R->>DB: select by url
+        R-->>B: 200 { ...row, duplicate: true }
+    end
+    R-->>B: 201 { ...row, duplicate: false }
+    B->>B: router.refresh() → server page re-reads DB
+```
+
+The cheap checks run first. Duplicates and the cap are checked before any network or LLM call, so neither uses Gemini quota.
+
+### Responses
+
+| Status | Meaning |
+|---|---|
+| `201` | Created. |
+| `200` | Already summarized: returns the stored row with `duplicate: true`. |
+| `400` | Invalid URL, or a disallowed target: non-http(s), credentials, port ≠ 80/443, private/reserved IP (directly, via DNS, or via a redirect), unresolvable host. |
+| `415` | Not HTML or plain text (PDF, image, JSON…). |
+| `429` | Daily cap reached. |
+| `502` | Target page failed: timeout, non-2xx, too many redirects, >10 MB, no readable text; or Gemini returned an unusable response. |
+| `503` | Gemini or the database is unavailable (after retries), or config is missing. |
+
+Errors are `{ "error": { "code", "message" } }` with a fixed, safe message. Upstream bodies and stack traces are never returned. Logs record only the error code, status, hostname, and upstream/DB error codes. No secrets, no full URLs.
+
+## Security
+
+- **SSRF, in layers:**
+  - http/https only, no credentials, ports 80/443 only.
+  - `localhost`, `*.local` and `*.internal` are blocked.
+  - Every IP returned by DNS must be public: loopback, RFC 1918, link-local (incl. `169.254.169.254`), CGNAT, multicast, reserved, and the IPv6 equivalents are blocked.
+  - Redirects are followed by hand (max 3), and each hop goes through all of these checks again.
+  - Numeric tricks (`2130706433`, `0x7f.1`, `[::ffff:127.0.0.1]`) are normalized by the URL parser and then blocked.
+- **Resource limits:** 8 s overall fetch deadline, 2 MB read cap, 10 MB declared-size reject, 15k-char LLM input, 12 s per Gemini attempt.
+- **Secrets:** server-only modules, sent in headers (never in URLs), never logged. The client bundle was checked to contain no Supabase code or key names.
+- **Prompt injection:** the article goes to Gemini inside delimiters, and the system instruction tells the model to ignore instructions in the content.
+
+## Testing
 
 ```zsh
-npm install
-cp .env.example .env.local   # fill in the values
-npm run dev
+npm test                                                        # 139 unit tests (Vitest)
+BASE_URL=https://article-summarizer-steel.vercel.app ./scripts/smoke.sh   # 34 end-to-end checks
 ```
 
-| Env var | Purpose |
+**Unit tests** (`tests/`):
+- URL validation and normalization.
+- The IP blocklist, including range edges.
+- `safeFetch` with mocked DNS and fetch: redirect to a private IP, mixed public/private DNS answers, the 4th redirect, PDF, 3 MB stream truncation, hanging server and hanging DNS.
+- Text extraction.
+- The Gemini client: `thoughtSignature`-only parts, retry counts, key never in the URL.
+
+**Smoke tests** (`scripts/smoke.sh`) run against a live deployment:
+- The happy path, duplicates and normalized duplicates, and that summaries persist.
+- Every SSRF case, including real redirects to `169.254.169.254` and to a hostname that resolves to `127.0.0.1`.
+- Bad input, PDF, a 3 MB page and a 10 s page (it must be cut off at our 8 s deadline).
+- Each check asserts the error **code** as well as the status, and that no internals leak.
+- `SMOKE_CAP=1` with `DAILY_CAP=0` also checks the 429.
+
+All 34 checks pass against production.
+
+## Scaling to 100× traffic
+
+The current design is right for free-tier volume. At 100× traffic, the bottleneck moves from our code to the Gemini quota and to holding a function open for every request.
+
+| Bottleneck at 100× | Change |
 |---|---|
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Service role key (server only, bypasses RLS) |
-| `GEMINI_API_KEY` | Gemini API key, sent in the `x-goog-api-key` header |
-| `GEMINI_MODEL` | e.g. `gemini-3.5-flash-lite` |
-| `DAILY_CAP` | Max new summaries per rolling 24h (integer) |
-
-All of these are server-only. None uses the `NEXT_PUBLIC_` prefix, and `lib/env.ts` and `lib/supabase.ts` import `server-only`.
-
-**Database:** apply `supabase/migrations/0001_summaries.sql` with the Supabase SQL editor or `supabase db push`. RLS is enabled with no policies, so only the service role can read or write the table.
-
-**Deploy:** import the repo in Vercel and add the 5 env vars for Production and Preview.
-
-## How it works
-
-```
-app/page.tsx                 server component (force-dynamic), reads Supabase directly
-app/SummarizeForm.tsx        client form, POSTs to /api/summarize, then router.refresh()
-app/api/summarize/route.ts   validate → normalize → dedupe → daily cap → safeFetch → extract → Gemini → insert
-lib/url.ts                   scheme/credentials/port/host checks + URL normalization (dedupe key)
-lib/ip.ts                    blocklist: loopback, private, link-local, CGNAT, multicast, reserved, IPv6 equivalents
-lib/safe-fetch.ts            DNS check of every address, manual redirects (≤3, each re-validated), 8s deadline,
-                             HTML/text only, 2 MB read cap
-lib/extract.ts               cheerio: drop script/style/nav/etc., prefer <article>/<main>, truncate to 15k chars
-lib/gemini.ts                generateContent, joins all text parts, retries 429/503 (2x, backoff + jitter), typed errors
-```
-
-### Status codes
-
-| Status | When |
-|---|---|
-| 201 | New summary created |
-| 200 | URL already summarized (`duplicate: true`): no Gemini call, no cap used |
-| 400 | Bad JSON or URL, non-http(s), credentials, port other than 80/443, blocked or unresolvable host, redirect to a blocked target |
-| 415 | Content-Type is not HTML or plain text (PDF, images, JSON) |
-| 429 | `DAILY_CAP` reached (rows created in the last 24h, counted in the DB) |
-| 502 | Page timeout (8s), non-2xx, too many redirects, declared size > 10 MB, no readable text, invalid Gemini response |
-| 503 | Gemini busy or unavailable after retries, database unavailable, missing config |
-| 500 | Unexpected bug (generic message) |
-
-Errors look like `{ "error": { "code", "message" } }`. Upstream bodies and stack traces are never returned. Logs record only the error code, status and hostname.
-
-## Tests
-
-```zsh
-npm test                                          # unit tests (Vitest): URL, IP, safeFetch, extract, Gemini
-BASE_URL=http://localhost:3000 ./scripts/smoke.sh # end-to-end against a running server
-BASE_URL=https://<app>.vercel.app ./scripts/smoke.sh
-```
-
-The smoke script checks:
-- the happy path, duplicates and normalized duplicates, and that summaries persist on `/`
-- localhost, `127.0.0.1`, `[::1]`, `169.254.169.254`, a redirect to a private IP and too many redirects
-- bad URLs, a PDF, a 3 MB page (truncated), an upstream 404 and a slow page (502 in under 12s)
-- that no error response leaks internals
-
-Set `SMOKE_CAP=1` with a server started with `DAILY_CAP=0` to test the 429.
-
-The redirect-to-private-IP and slow-page cases use postman-echo.com (`REDIRECTOR`). httpbin.org and httpbingo.org now refuse to redirect to private addresses and cap `/delay`, so they can't exercise those paths. Each error case asserts the error code as well as the HTTP status, so a third-party failure can't produce a false pass.
+| **Gemini quota and latency.** Each request waits synchronously for the LLM (up to ~50 s in the worst case). | Make summarization **async**: `POST` inserts a `pending` row and enqueues a job (Vercel Queues, QStash or Postgres `pgmq`), a worker fills in the summary, and the UI polls `GET /api/summaries/:id`. Use a paid Gemini tier with a fallback model, and size worker concurrency to the quota. |
+| **Abuse and fairness.** A single global cap lets one client use up everyone's quota. | **Per-client rate limits** (Vercel WAF or Upstash Redis) on top of the global cap. Add auth if usage needs to be attributed to users. |
+| **Soft cap.** Count-then-insert can overshoot under concurrency. | Enforce the cap **atomically** in a Postgres function (advisory lock, or a daily counter row updated with `UPDATE … RETURNING`). |
+| **Duplicate work.** Concurrent requests for the same new URL each call Gemini, and the unique constraint keeps one result. | The `pending` row claims the URL **before** fetching, so later requests see it and wait instead of calling Gemini again. Also dedupe on `<link rel="canonical">` and a content hash. |
+| **Home page reads.** Every view queries Postgres for 200 rows. | **Cache** the list (`unstable_cache` / tags, invalidated on insert), add **cursor pagination** on an index over `created_at`, which also serves the cap count. |
+| **DNS rebinding** (the remaining SSRF gap). | Re-check the IP **at connect time** (undici `Agent` with a custom `lookup`) and/or route outbound fetches through an egress proxy with an allowlist. |
+| **Visibility.** | Structured logs to a log drain, plus metrics for Gemini latency and 429 rate, fetch failures by code, and queue depth. Alert on error-rate spikes. |
 
 ## Known limitations
 
-- **DNS rebinding (TOCTOU).** The app validates every address returned by `dns.lookup`, but `fetch` resolves the hostname again when it connects. A hostile DNS server with a very short TTL could return a public IP for the check and a private IP for the connection.
-  - Hardening: pass an undici `Agent({ connect: { lookup } })` whose `lookup` runs `isBlockedAddress`, so the check applies to the IP that is actually used.
-  - On Vercel the impact is limited because functions have no private network to reach.
-- **Soft daily cap.** The count and the insert are not one atomic step, so N concurrent requests can exceed the cap by up to N−1. A strict cap would need a Postgres function that takes an advisory lock and then counts and inserts.
-- **Large pages.** Only the first 2 MB is read and the first 15k characters of text are summarized.
-- **JS-rendered pages** (single-page apps with empty server HTML) return 502 "no readable text". PDFs are not supported.
-- No auth and no per-IP rate limiting, by design for this assignment.
+- **DNS rebinding.** IPs are checked from `dns.lookup`, and then `fetch` resolves the name again. A hostile DNS server could answer differently the second time. The fix is in the scaling table above.
+- **The daily cap is soft** under concurrent requests.
+- **JS-rendered pages** with empty server HTML return 502, and PDFs are not supported.
+- No auth or per-user limits, by design for this assignment.
+
+## Run locally
+
+```zsh
+npm install
+cp .env.example .env.local   # SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY, GEMINI_MODEL, DAILY_CAP
+npm run dev                  # http://localhost:3000
+```
+
+Create the table by running [`supabase/migrations/0001_summaries.sql`](supabase/migrations/0001_summaries.sql) in the Supabase SQL editor. To deploy: `vercel deploy --prod`, after adding the same five env vars in Vercel.
