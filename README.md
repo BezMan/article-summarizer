@@ -75,7 +75,7 @@ lib/*                      building blocks: url, ip, safe-fetch, extract, gemini
 | Secrets | Vercel env vars | Server-only, never `NEXT_PUBLIC_`; the keys are marked *sensitive*. |
 | Client state | React `useState` | Only the input text and the status message. No cookies, sessions or local storage. |
 
-**Access control.** RLS is enabled with **no policies**, and `anon`/`authenticated` have no grants, so the public Supabase key can read nothing. Only `service_role` can access the table, and that key exists only inside the Vercel function. The app itself only ever selects and inserts. See [`supabase/migrations/0001_summaries.sql`](supabase/migrations/0001_summaries.sql).
+**Access control.** RLS is enabled with **no policies**, and `anon`/`authenticated` have no grants, so the public Supabase key can read nothing. `service_role`, whose key exists only inside the Vercel function, has exactly `select, insert`. It has no `update`, `delete` or `truncate`, so even a leaked key could not modify or wipe existing rows. See [`supabase/migrations/0001_summaries.sql`](supabase/migrations/0001_summaries.sql).
 
 ## Request flow: `POST /api/summarize`
 
